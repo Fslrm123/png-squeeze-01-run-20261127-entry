@@ -1,8 +1,9 @@
-// Optimal-parsing DEFLATE (RFC 1951), written from the specification: hash-chain match finding
-// (with suffix-match reuse inside long matches), a shortest-path parse under a bit-cost model,
-// Huffman code lengths rebuilt from the parse and iterated, dynamic-Huffman blocks emitted with
-// a bit writer. The output is a complete zlib stream (RFC 1950 header + deflate blocks + Adler-32).
-// Deterministic: fixed chain limits and iteration counts chosen by input size, never by the clock.
+// Optimal-parsing DEFLATE (RFC 1951), written from the specification: two hash-chain match
+// finders (4-byte main chain, 3-byte fallback) keeping up to four distinct-distance candidates
+// per position, a shortest-path parse under a bit-cost model, Huffman code lengths rebuilt from
+// the parse and iterated, dynamic-Huffman blocks emitted with a bit writer. The output is a
+// complete zlib stream (RFC 1950 header + deflate blocks + Adler-32). Deterministic: fixed
+// chain limits and iteration counts chosen by input size, never by the clock.
 
 import { adler32 } from './png.mjs';
 
@@ -17,8 +18,9 @@ const CLEN_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1
 
 const MAX_LEN = 258;
 const MAX_DIST = 32768;
-const HASH_BITS = 15;
+const HASH_BITS = 17;
 const HASH_SIZE = 1 << HASH_BITS;
+const NCAND = 4;
 
 // Per-length and per-distance code lookups, precomputed once.
 const LEN_CODE_OF = new Uint8Array(MAX_LEN + 1);
@@ -54,6 +56,11 @@ for (let d = 1; d <= MAX_DIST; d++) {
 
 function hash3(data, i) {
   const v = (data[i] << 16) ^ (data[i + 1] << 8) ^ data[i + 2];
+  return ((v * 0x9e3779b1) >>> (32 - HASH_BITS)) & (HASH_SIZE - 1);
+}
+
+function hash4(data, i) {
+  const v = (data[i] << 24) ^ (data[i + 1] << 16) ^ (data[i + 2] << 8) ^ data[i + 3];
   return ((v * 0x9e3779b1) >>> (32 - HASH_BITS)) & (HASH_SIZE - 1);
 }
 
@@ -162,69 +169,119 @@ class BitWriter {
 }
 
 /**
- * For every position, a good match (length 3..258, distance <= 32768) via hash chains. Positions
- * inside a found match reuse its suffix (length shrinking by one per step) instead of searching
- * again; every position is still inserted into the hash so later matches can point at it.
+ * For every position, up to NCAND matches (length 3..258, distance <= 32768, distinct
+ * distances) via hash chains: a 4-byte-hash main chain finds matches of length >= 4; when it
+ * finds none, a 3-byte-hash chain with a small cap looks for length-3 matches. Match lengths
+ * are measured with 4-byte word compares. Positions inside a very long match (length >= skipAt)
+ * may reuse its suffix instead of searching again; every position is still inserted into the
+ * hashes so later matches can point at it.
  */
 function findMatches(data, maxChain, useSublen = true, skipAt = 3) {
   const n = data.length;
-  const bestLen = new Uint16Array(n);
-  const bestDist = new Uint16Array(n);
-  // Second candidate per position: the longest match at a distance different from the best one's
-  // (a shorter match at a cheaper distance can win in the parse).
-  const altLen = new Uint16Array(n);
-  const altDist = new Uint16Array(n);
+  // Padded word view for 4-byte match compares.
+  const padded = new Uint8Array(n + 8);
+  padded.set(data);
+  const words = new Uint32Array(padded.buffer);
+  const read32 = (pos) => {
+    const k = pos >> 2;
+    const s = (pos & 3) << 3;
+    return s === 0 ? words[k] : (words[k] >>> s) | (words[k + 1] << (32 - s));
+  };
+  // Precomputed unaligned word at every position (cheap first-word match test).
+  const wordAt = new Uint32Array(n + 4);
+  for (let i = 0; i < n; i++) wordAt[i] = read32(i);
+  const matchLen = (a, b, maxLen) => {
+    let len = 0;
+    const lim = maxLen - 3;
+    while (len < lim) {
+      if (wordAt[a + len] !== wordAt[b + len]) break;
+      len += 4;
+    }
+    while (len < maxLen && data[a + len] === data[b + len]) len++;
+    return len;
+  };
+  const candLen = new Uint16Array(n * NCAND);
+  const candDist = new Uint16Array(n * NCAND);
   const head = new Int32Array(HASH_SIZE).fill(-1);
   const prev = new Int32Array(n).fill(-1);
+  const head4 = new Int32Array(HASH_SIZE).fill(-1);
+  const prev4 = new Int32Array(n).fill(-1);
   let pendingLen = 0;
   let pendingDist = 0;
+  const tmpL = new Int32Array(NCAND);
+  const tmpD = new Int32Array(NCAND);
+  // Precomputed hashes (each position's hash is used twice: search + insert).
+  const h3 = new Uint32Array(n);
+  const h4 = new Uint32Array(n);
+  for (let i = 0; i + 2 < n; i++) h3[i] = hash3(data, i);
+  for (let i = 0; i + 3 < n; i++) h4[i] = hash4(data, i);
+  let bl = 0;
+  let nc = 0;
+  let bd = 0;
+  const consider = (len, dist) => {
+    let slot = -1;
+    for (let s = 0; s < nc; s++) if (tmpD[s] === dist) { slot = s; break; }
+    if (slot === -1 && nc < NCAND) slot = nc++;
+    if (slot !== -1 && len > tmpL[slot]) { tmpL[slot] = len; tmpD[slot] = dist; }
+    else if (slot === -1) {
+      let weak = 0;
+      for (let s = 1; s < NCAND; s++) if (tmpL[s] < tmpL[weak] || (tmpL[s] === tmpL[weak] && tmpD[s] > tmpD[weak])) weak = s;
+      if (len > tmpL[weak] || (len === tmpL[weak] && dist < tmpD[weak])) { tmpL[weak] = len; tmpD[weak] = dist; }
+    }
+    if (len > bl) { bl = len; bd = dist; }
+  };
   for (let i = 0; i < n; i++) {
     if (useSublen && pendingLen > 0) {
-      bestLen[i] = pendingLen;
-      bestDist[i] = pendingDist;
+      candLen[i * NCAND] = pendingLen;
+      candDist[i * NCAND] = pendingDist;
       pendingLen--;
     } else if (i + 2 < n) {
-      let cand = head[hash3(data, i)];
-      let chain = 0;
-      let bl = 0;
-      let bd = 0;
-      let al = 0;
-      let ad = 0;
-      let chainCap = maxChain;
+      bl = 0;
+      nc = 0;
+      bd = 0;
       const maxLen = Math.min(MAX_LEN, n - i);
-      while (cand !== -1 && chain < chainCap) {
-        const dist = i - cand;
-        if (dist > MAX_DIST) break;
-        if (bl === 0 || data[cand + bl] === data[i + bl]) {
-          let len = 0;
-          while (len < maxLen && data[cand + len] === data[i + len]) len++;
-          if (len >= 3) {
-            if (len > bl) {
-              if (bd !== 0 && bd !== dist && bl > al) {
-                al = bl;
-                ad = bd;
-              }
-              bl = len;
-              bd = dist;
-              if (len >= maxLen || len >= 128) break;
-              // A decent match already: spend less of the chain looking for a better one.
-              if (len >= 32) chainCap = Math.min(chainCap, chain + 4);
-              else if (len >= 16) chainCap = Math.min(chainCap, chain + 8);
-            } else if (dist !== bd && len > al) {
-              al = len;
-              ad = dist;
+      // Main walk: 4-byte hash chain (matches of length >= 4 live here, far fewer collisions).
+      if (i + 3 < n) {
+        let cand = head4[h4[i]];
+        let chain = 0;
+        let chainCap = maxChain;
+        while (cand !== -1 && chain < chainCap) {
+          const dist = i - cand;
+          if (dist > MAX_DIST) break;
+          if (bl === 0 || data[cand + bl] === data[i + bl]) {
+            const len = matchLen(cand, i, maxLen);
+            if (len >= 4) {
+              consider(len, dist);
+              if (len >= maxLen) break;
+              if (len >= 128) chainCap = Math.min(chainCap, chain + 16);
             }
           }
+          cand = prev4[cand];
+          chain++;
         }
-        cand = prev[cand];
-        chain++;
       }
-      if (bl >= 3) {
-        bestLen[i] = bl;
-        bestDist[i] = bd;
-        if (al >= 3) {
-          altLen[i] = al;
-          altDist[i] = ad;
+      // Fallback: 3-byte hash chain with a small cap, for length-3 matches (and any the 4-byte
+      // walk's cap cut off when it found nothing long).
+      if (bl < 4) {
+        let cand = head[h3[i]];
+        let chain = 0;
+        const w3 = wordAt[i] & 0xffffff;
+        while (cand !== -1 && chain < 64) {
+          const dist = i - cand;
+          if (dist > MAX_DIST) break;
+          if ((wordAt[cand] & 0xffffff) === w3) {
+            const len = matchLen(cand, i, maxLen);
+            if (len >= 3) consider(len, dist);
+          }
+          cand = prev[cand];
+          chain++;
+        }
+      }
+      if (nc > 0) {
+        for (let s = 0; s < nc; s++) {
+          candLen[i * NCAND + s] = tmpL[s];
+          candDist[i * NCAND + s] = tmpD[s];
+          tmpL[s] = 0; tmpD[s] = 0;
         }
         if (bl >= skipAt) {
           pendingLen = bl - 1;
@@ -233,24 +290,29 @@ function findMatches(data, maxChain, useSublen = true, skipAt = 3) {
       }
     }
     if (i + 2 < n) {
-      const h = hash3(data, i);
+      const h = h3[i];
       prev[i] = head[h];
       head[h] = i;
     }
+    if (i + 3 < n) {
+      const h = h4[i];
+      prev4[i] = head4[h];
+      head4[h] = i;
+    }
   }
-  return { bestLen, bestDist, altLen, altDist };
+  return { candLen, candDist };
 }
 
-// Candidate match lengths for the DP: every length up to 32, then length-code boundaries and L.
+// Candidate match lengths for the DP: every length up to 16, then length-code boundaries and L.
 const CAND = new Uint16Array(64);
 function candidateLengths(L) {
   let k = 0;
-  const small = Math.min(L, 32);
+  const small = Math.min(L, 16);
   for (let l = 3; l <= small; l++) CAND[k++] = l;
-  if (L > 32) {
+  if (L > 16) {
     for (let i = 0; i < LEN_BASE.length; i++) {
       const b = LEN_BASE[i];
-      if (b > 32 && b < L) CAND[k++] = b;
+      if (b > 16 && b < L) CAND[k++] = b;
     }
     CAND[k++] = L;
   }
@@ -263,7 +325,7 @@ function candidateLengths(L) {
  * excluded (its frequency is counted).
  */
 function parseBlock(data, start, end, matches, litCost, distCost) {
-  const { bestLen, bestDist, altLen, altDist } = matches;
+  const { candLen, candDist } = matches;
   const n = end - start;
   const lenBitCost = new Float64Array(MAX_LEN + 1);
   for (let len = 3; len <= MAX_LEN; len++) lenBitCost[len] = litCost[257 + LEN_CODE_OF[len]] + LEN_EXTRA_BITS[len];
@@ -278,10 +340,10 @@ function parseBlock(data, start, end, matches, litCost, distCost) {
     let best = litCost[data[pos]] + cost[i + 1];
     let bestL = 0;
     let bestD = 0;
-    for (let m = 0; m < 2; m++) {
-      const L = Math.min(m === 0 ? bestLen[pos] : altLen[pos], n - i);
+    for (let m = 0; m < NCAND; m++) {
+      const L = Math.min(candLen[pos * NCAND + m], n - i);
       if (L < 3) continue;
-      const d = m === 0 ? bestDist[pos] : altDist[pos];
+      const d = candDist[pos * NCAND + m];
       const dCost = distBitCost[d];
       const k = candidateLengths(L);
       for (let j = 0; j < k; j++) {
