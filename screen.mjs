@@ -130,7 +130,7 @@ const FINAL_OPTS = [
  * Fixed counts of work (never the clock), so output is identical across runs.
  */
 function optimalParams(size) {
-  if (size <= 1 << 20) return { maxChain: 32, iterations: 2, blockSize: 1 << 18, useSublen: true, skipAt: 999 };
+  if (size <= 1 << 20) return { maxChain: 24, iterations: 1, blockSize: 1 << 18, useSublen: true, skipAt: 999 };
   if (size <= 2 << 20) return { maxChain: 24, iterations: 1, blockSize: 1 << 18, useSublen: true, skipAt: 999 };
   return { maxChain: 16, iterations: 1, blockSize: 1 << 18, useSublen: true, skipAt: 999 };
 }
